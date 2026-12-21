@@ -1,0 +1,254 @@
+// Опрос Nightscout (только чтение)
+#include "app.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <ArduinoJson.h>
+
+NsData g_ns;
+SemaphoreHandle_t g_nsMutex;
+static volatile bool s_refresh = true;
+static uint32_t s_lastStatusMs = 0;
+static bool s_statusOk = false;
+
+void nsRequestRefresh() { s_refresh = true; }
+
+static String baseUrl() {
+  String u = g_set.nsUrl;
+  u.trim();
+  while (u.endsWith("/")) u.remove(u.length() - 1);
+  if (u.length() && !u.startsWith("http")) u = "https://" + u;
+  return u;
+}
+
+static String withToken(String path) {
+  if (g_set.nsToken.length()) {
+    path += (path.indexOf('?') >= 0) ? "&token=" : "?token=";
+    path += g_set.nsToken;
+  }
+  return path;
+}
+
+static void setErr(int code, const char *msg) {
+  xSemaphoreTake(g_nsMutex, portMAX_DELAY);
+  g_ns.lastHttp = code;
+  strlcpy(g_ns.err, msg, sizeof g_ns.err);
+  xSemaphoreGive(g_nsMutex);
+}
+
+// Выполнить GET и разобрать JSON с фильтром
+static int getJson(const String &path, JsonDocument &doc, JsonDocument &filter) {
+  String url = baseUrl() + withToken(path);
+  WiFiClientSecure sec;
+  WiFiClient plain;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setTimeout(15000);
+  http.setConnectTimeout(10000);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  bool ok;
+  if (url.startsWith("https")) {
+    sec.setInsecure();
+    ok = http.begin(sec, url);
+  } else {
+    ok = http.begin(plain, url);
+  }
+  if (!ok) return -100;
+  http.addHeader("Accept", "application/json");
+  int code = http.GET();
+  if (code == 200) {
+    DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+    if (e) code = -200;
+  }
+  http.end();
+  return code;
+}
+
+static int64_t daysFromCivil(int y, unsigned m, unsigned d) {
+  y -= m <= 2;
+  const int era = (y >= 0 ? y : y - 399) / 400;
+  const unsigned yoe = (unsigned)(y - era * 400);
+  const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+  const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  return era * 146097 + (int64_t)doe - 719468;
+}
+
+// "2026-12-21T08:01:02.123Z" -> unix
+static uint32_t parseIso(const char *s) {
+  if (!s) return 0;
+  int Y, M, D, h, m, sec;
+  if (sscanf(s, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) != 6) return 0;
+  int64_t t = daysFromCivil(Y, M, D) * 86400 + h * 3600 + m * 60 + sec;
+  // смещение вида +03:00
+  const char *p = strchr(s + 19, '+');
+  const char *q = strchr(s + 19, '-');
+  const char *z = p ? p : q;
+  if (z) {
+    int oh = 0, om = 0;
+    if (sscanf(z + 1, "%d:%d", &oh, &om) >= 1) {
+      int off = oh * 3600 + om * 60;
+      t += (z == q) ? off : -off;
+    }
+  }
+  return (uint32_t)t;
+}
+
+static void fetchStatus() {
+  JsonDocument filter;
+  filter["settings"]["units"] = true;
+  filter["settings"]["thresholds"] = true;
+  JsonDocument doc;
+  int code = getJson("/api/v1/status.json", doc, filter);
+  if (code != 200) return;
+  const char *units = doc["settings"]["units"] | "mmol";
+  JsonObject th = doc["settings"]["thresholds"];
+  xSemaphoreTake(g_nsMutex, portMAX_DELAY);
+  g_ns.mmol = strncmp(units, "mmol", 4) == 0;
+  if (!th.isNull()) {
+    // В status.json пороги уже в мг/дл; на всякий случай переводим, если пришли ммоль
+    auto mg = [](float v) { return (int)lroundf(v < 40 ? v * 18.0f : v); };
+    g_ns.thHigh = mg(th["bgHigh"] | 216.0f);
+    g_ns.thTargetHigh = mg(th["bgTargetTop"] | 180.0f);
+    g_ns.thTargetLow = mg(th["bgTargetBottom"] | 72.0f);
+    g_ns.thLow = mg(th["bgLow"] | 63.0f);
+    g_ns.haveStatus = true;
+  }
+  xSemaphoreGive(g_nsMutex);
+  s_statusOk = true;
+}
+
+static bool fetchEntries() {
+  String path = "/api/v1/entries/sgv.json?count=";
+  if (timeValid()) {
+    uint64_t from = (uint64_t)(nowSec() - 3 * 3600 - 600) * 1000ULL;
+    path += "350&find%5Bdate%5D%5B%24gte%5D=" + String((unsigned long long)from);
+  } else {
+    path += "40";
+  }
+  JsonDocument filter;
+  filter[0]["sgv"] = true;
+  filter[0]["date"] = true;
+  filter[0]["direction"] = true;
+  JsonDocument doc;
+  int code = getJson(path, doc, filter);
+  if (code != 200) {
+    char b[80];
+    if (code == 401) snprintf(b, sizeof b, "Nightscout: нет доступа (401), проверьте токен");
+    else if (code < 0) snprintf(b, sizeof b, "Nightscout недоступен (%d)", code);
+    else snprintf(b, sizeof b, "Nightscout: ошибка %d", code);
+    setErr(code, b);
+    return false;
+  }
+  static Reading tmp[MAX_READINGS];
+  int n = 0;
+  for (JsonObject e : doc.as<JsonArray>()) {
+    if (n >= MAX_READINGS) break;
+    int sgv = e["sgv"] | 0;
+    uint64_t d = e["date"] | 0ULL;
+    if (sgv < 20 || sgv > 600 || d == 0) continue;
+    tmp[n].t = (uint32_t)(d / 1000ULL);
+    tmp[n].sgv = sgv;
+    tmp[n].dir = dirFromString(e["direction"] | "");
+    n++;
+  }
+  // сортировка по возрастанию времени (NS отдаёт по убыванию)
+  std::sort(tmp, tmp + n, [](const Reading &a, const Reading &b) { return a.t < b.t; });
+  // убрать дубликаты по времени
+  int m = 0;
+  for (int i = 0; i < n; i++) {
+    if (m && tmp[m - 1].t == tmp[i].t) { tmp[m - 1] = tmp[i]; continue; }
+    tmp[m++] = tmp[i];
+  }
+  xSemaphoreTake(g_nsMutex, portMAX_DELAY);
+  if (m > 0) {
+    memcpy(g_ns.r, tmp, sizeof(Reading) * m);
+    g_ns.n = m;
+  }
+  g_ns.lastOkT = nowSec();
+  g_ns.lastHttp = 200;
+  g_ns.err[0] = 0;
+  xSemaphoreGive(g_nsMutex);
+  return true;
+}
+
+static void fetchDeviceStatus() {
+  JsonDocument filter;
+  filter[0]["openaps"]["iob"]["iob"] = true;
+  filter[0]["openaps"]["iob"]["time"] = true;
+  filter[0]["openaps"]["iob"]["timestamp"] = true;
+  filter[0]["openaps"]["suggested"]["COB"] = true;
+  filter[0]["openaps"]["suggested"]["timestamp"] = true;
+  filter[0]["openaps"]["enacted"]["COB"] = true;
+  filter[0]["pump"]["reservoir"] = true;
+  filter[0]["pump"]["battery"]["percent"] = true;
+  filter[0]["uploaderBattery"] = true;
+  filter[0]["uploader"]["battery"] = true;
+  filter[0]["created_at"] = true;
+  JsonDocument doc;
+  int code = getJson("/api/v1/devicestatus.json?count=5", doc, filter);
+  if (code != 200) return;
+  float iob = NAN, cob = NAN, res = NAN;
+  int pb = -1, ub = -1;
+  uint32_t lt = 0;
+  for (JsonObject d : doc.as<JsonArray>()) {
+    JsonObject oa = d["openaps"];
+    if (!oa.isNull()) {
+      if (isnan(iob) && !oa["iob"]["iob"].isNull()) {
+        iob = oa["iob"]["iob"].as<float>();
+        uint32_t t = parseIso(oa["iob"]["time"] | (const char *)nullptr);
+        if (!t) t = parseIso(oa["iob"]["timestamp"] | (const char *)nullptr);
+        if (!t) t = parseIso(d["created_at"] | (const char *)nullptr);
+        if (t > lt) lt = t;
+      }
+      if (isnan(cob)) {
+        if (!oa["suggested"]["COB"].isNull()) cob = oa["suggested"]["COB"].as<float>();
+        else if (!oa["enacted"]["COB"].isNull()) cob = oa["enacted"]["COB"].as<float>();
+      }
+      uint32_t st = parseIso(oa["suggested"]["timestamp"] | (const char *)nullptr);
+      if (st > lt) lt = st;
+    }
+    if (isnan(res) && !d["pump"]["reservoir"].isNull()) res = d["pump"]["reservoir"].as<float>();
+    if (pb < 0 && !d["pump"]["battery"]["percent"].isNull()) pb = d["pump"]["battery"]["percent"].as<int>();
+    if (ub < 0) {
+      if (!d["uploaderBattery"].isNull()) ub = d["uploaderBattery"].as<int>();
+      else if (!d["uploader"]["battery"].isNull()) ub = d["uploader"]["battery"].as<int>();
+    }
+  }
+  xSemaphoreTake(g_nsMutex, portMAX_DELAY);
+  g_ns.haveDs = true;
+  g_ns.iob = iob;
+  g_ns.cob = cob;
+  g_ns.reservoir = res;
+  g_ns.pumpBat = pb;
+  g_ns.phoneBat = ub;
+  if (lt) g_ns.loopT = lt;
+  xSemaphoreGive(g_nsMutex);
+}
+
+static void nsTask(void *) {
+  uint32_t lastFetch = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(500));
+    if (WiFi.status() != WL_CONNECTED) continue;
+    if (g_set.nsUrl.length() == 0) {
+      setErr(0, "Не задан адрес Nightscout");
+      continue;
+    }
+    uint32_t ms = millis();
+    // следующее значение ждём через ~5 мин после последнего, но опрашиваем не реже раза в минуту
+    bool due = s_refresh || lastFetch == 0 || ms - lastFetch >= 60000;
+    if (!due) continue;
+    s_refresh = false;
+    lastFetch = ms;
+    if (!s_statusOk || ms - s_lastStatusMs > 3600000UL) {
+      s_lastStatusMs = ms;
+      fetchStatus();
+    }
+    if (fetchEntries()) fetchDeviceStatus();
+  }
+}
+
+void nsStart() {
+  g_nsMutex = xSemaphoreCreateMutex();
+  xTaskCreatePinnedToCore(nsTask, "ns", 12288, nullptr, 1, nullptr, 0);
+}

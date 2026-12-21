@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Сахарок-дисплей — прошивка</title>
+<script type="module" src="https://unpkg.com/esp-web-tools@10/dist/web/install-button.js?module"></script>
+<style>
+  body{font-family:-apple-system,Segoe UI,sans-serif;max-width:640px;margin:40px auto;padding:0 16px;background:#111;color:#eee;line-height:1.5}
+  h1{font-size:26px} .ver{color:#888}
+  ol li{margin:8px 0} code{background:#222;padding:2px 6px;border-radius:4px}
+  esp-web-install-button button{font-size:18px}
+  .warn{background:#332200;border:1px solid #664400;padding:10px 14px;border-radius:8px}
+</style>
+</head>
+<body>
+<h1>Сахарок-дисплей</h1>
+<p class="ver">Версия __VERSION__ · плата Guition JC3248W535</p>
+<ol>
+  <li>Откройте эту страницу в <b>Chrome</b> или <b>Edge</b> на компьютере.</li>
+  <li>Подключите плату к компьютеру кабелем USB-C (кабель должен передавать данные, не только зарядку).</li>
+  <li>Нажмите кнопку ниже и выберите порт платы (обычно «USB JTAG/serial debug unit» или «USB Serial»).</li>
+  <li>При первой прошивке согласитесь стереть плату (Erase).</li>
+</ol>
+<p><esp-web-install-button manifest="manifest.json">
+  <button slot="activate">Прошить плату</button>
+  <span slot="unsupported">Этот браузер не умеет прошивать. Откройте страницу в Chrome или Edge.</span>
+  <span slot="not-allowed">Нужна защищённая страница (https).</span>
+</esp-web-install-button></p>
+<p class="warn">Если плата не находится или прошивка не стартует: зажмите на плате кнопку BOOT, нажмите и отпустите RST, отпустите BOOT и попробуйте ещё раз.</p>
+<p>После прошивки на экране появится инструкция: подключитесь телефоном к Wi-Fi <code>Sakharok-Setup</code>, выберите домашнюю сеть 2,4 ГГц и впишите адрес Nightscout.</p>
+<p class="ver">Это вспомогательный экран. Основные тревоги — на телефоне.</p>
+</body>
+</html>
