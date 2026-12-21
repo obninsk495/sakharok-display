@@ -1,5 +1,17 @@
 // Тревоги по сахару и по отсутствию данных
 #include "app.h"
+#include <esp_timer.h>
+
+// Повторы и отсрочки не зависят от синхронизации NTP.
+uint32_t alarmSeconds() {
+  return (uint32_t)(esp_timer_get_time() / 1000000LL);
+}
+
+bool readingFresh(uint32_t now, uint32_t t) {
+  if (!timeValid() || !t || t > now) return false;
+  uint32_t age = now - t;
+  return age < 900 && (!g_set.enStale || age < (uint32_t)g_set.staleMin * 60);
+}
 
 AlarmState g_alarm;
 
@@ -19,6 +31,12 @@ static int severity(AlarmKind k) {
     case AK_STALE: return 1;
     default: return 0;
   }
+}
+
+static bool sameFamily(AlarmKind a, AlarmKind b) {
+  if (a == AK_LOW || a == AK_ULOW) return b == AK_LOW || b == AK_ULOW;
+  if (a == AK_HIGH || a == AK_UHIGH) return b == AK_HIGH || b == AK_UHIGH;
+  return a == b;
 }
 
 const char *alarmTitle(AlarmKind k) {
@@ -48,7 +66,7 @@ void alarmThresholds(int &uLow, int &low, int &high, int &uHigh) {
 }
 
 void alarmsSnooze(int minutes) {
-  uint32_t now = nowSec();
+  uint32_t now = alarmSeconds();
   g_alarm.snoozeUntil = now + minutes * 60;
   s_snoozeKind = g_alarm.kind;
   g_alarm.snoozed = true;
@@ -65,8 +83,8 @@ void alarmsSilence() {
 }
 
 void alarmsUpdate() {
-  if (!timeValid()) return;
-  uint32_t now = nowSec();
+  uint32_t wall = nowSec();
+  uint32_t now = alarmSeconds();
 
   int sgv = 0;
   uint32_t t = 0;
@@ -81,11 +99,15 @@ void alarmsUpdate() {
   alarmThresholds(uLow, low, high, uHigh);
 
   AlarmKind k = AK_NONE;
-  bool fresh = t && now - t < 15 * 60;
+  bool fresh = readingFresh(wall, t);
   if (!fresh) {
     s_lowLevel = s_highLevel = 0;
-    bool stale = (t == 0) ? (millis() > 10UL * 60 * 1000) : (now - t >= (uint32_t)g_set.staleMin * 60);
-    if (g_set.enStale && stale) k = AK_STALE;
+    // Сохраняем 10 минут на первичное подключение. При потере
+    // активной тревоги сразу сообщаем об отсутствии свежих данных.
+    bool knownAge = timeValid() && t && t <= wall;
+    bool stale = s_lastKind != AK_NONE ||
+        (knownAge ? wall - t >= (uint32_t)g_set.staleMin * 60 : now >= 600);
+    if (g_set.enStale && stale && g_set.wifiSsid.length() && g_set.nsUrl.length()) k = AK_STALE;
   } else {
     // низкий: с гистерезисом держим текущий уровень
     int lvl = 0;
@@ -117,7 +139,9 @@ void alarmsUpdate() {
   }
 
   // отложено?
-  bool snoozed = g_alarm.snoozed && now < g_alarm.snoozeUntil && severity(k) <= severity(s_snoozeKind);
+  bool snoozed = g_alarm.snoozed && now < g_alarm.snoozeUntil &&
+      severity(k) <= severity(s_snoozeKind) &&
+      sameFamily(k, s_snoozeKind);
   if (g_alarm.snoozed && !snoozed) {
     g_alarm.snoozed = false;
     s_nextRing = 0;  // отложенность кончилась или стало хуже — звонить сразу
@@ -128,7 +152,7 @@ void alarmsUpdate() {
     return;
   }
 
-  bool escalated = severity(k) > severity(s_lastKind);
+  bool escalated = !sameFamily(k, s_lastKind) || severity(k) > severity(s_lastKind);
   s_lastKind = k;
   if (escalated || s_nextRing == 0 || now >= s_nextRing) {
     uint32_t rep = (uint32_t)g_set.repeatMin * 60;
