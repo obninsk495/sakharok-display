@@ -27,6 +27,7 @@ static void startPortal() {
   s_portal = true;
   uiSetPortalInfo(true, AP_NAME);
   wm.startConfigPortal(AP_NAME);
+  WiFi.setSleep(false);
 }
 
 void setup() {
@@ -40,6 +41,8 @@ void setup() {
   tzset();
 
   WiFi.mode(WIFI_STA);
+  // Без энергосбережения Wi-Fi: на ESP32-S3 с PSRAM пробуждение радио во время записи во флеш роняет плату
+  WiFi.setSleep(false);
   WiFi.setHostname("sakharok");
   WiFi.setAutoReconnect(true);
 
@@ -69,6 +72,7 @@ void loop() {
       s_portal = false;
       uiSetPortalInfo(false, nullptr);
       WiFi.mode(WIFI_STA);
+      WiFi.setSleep(false);
     }
   }
   if (!s_webUp && WiFi.status() == WL_CONNECTED && !s_portal) {
