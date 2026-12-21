@@ -4,7 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#define FW_VERSION "0.1.3"
+#define FW_VERSION "0.1.4"
 
 // ---------- Настройки (хранятся в NVS) ----------
 struct Settings {
@@ -52,7 +52,6 @@ struct NsData {
 extern NsData g_ns;
 extern SemaphoreHandle_t g_nsMutex;
 void nsInit();                // создать мьютекс (до всего остального)
-void nsInit();                // создать мьютекс (до всего остального)
 void nsStart();               // запуск фоновой задачи опроса (после подключения Wi-Fi) (после старта Wi-Fi)
 void nsRequestRefresh();      // обновить сейчас
 
@@ -70,6 +69,8 @@ struct AlarmState {
   uint16_t sgv = 0;
 };
 extern AlarmState g_alarm;
+bool readingFresh(uint32_t now, uint32_t t);
+uint32_t alarmSeconds();
 void alarmsUpdate();
 void alarmsSnooze(int minutes);
 void alarmsSilence();         // заглушить текущий звонок без отложения
