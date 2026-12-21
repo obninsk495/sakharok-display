@@ -32,15 +32,24 @@ static void startPortal() {
 
 void setup() {
   Serial.begin(115200);
+  delay(1500);  // дать USB-консоли подключиться
+  Serial.println("[boot] " FW_VERSION);
+  Serial.printf("[boot] psram %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
   settingsLoad();
+  Serial.println("[boot] settings ok");
   nsStart();
+  Serial.println("[boot] ns task ok");
   uiBegin();
+  Serial.println("[boot] ui ok");
   audioBegin();
+  Serial.println("[boot] audio ok");
 
   setenv("TZ", "MSK-3", 1);
   tzset();
 
+  Serial.println("[boot] wifi mode...");
   WiFi.mode(WIFI_STA);
+  Serial.println("[boot] wifi mode ok");
   // Без энергосбережения Wi-Fi: на ESP32-S3 с PSRAM пробуждение радио во время записи во флеш роняет плату
   WiFi.setSleep(false);
   WiFi.setHostname("sakharok");
@@ -56,11 +65,14 @@ void setup() {
   wm.setShowInfoUpdate(false);
   wm.setBreakAfterConfig(true);
 
+  Serial.println("[boot] wm params ok");
   if (wm.getWiFiIsSaved()) {
+    Serial.println("[boot] wifi saved, connecting");
     WiFi.begin();  // сохранённая сеть; переподключаемся бесконечно
   } else {
     startPortal();
   }
+  Serial.println("[boot] setup done");
   configTzTime("MSK-3", "pool.ntp.org", "time.google.com", "ntp1.vniiftri.ru");
 }
 

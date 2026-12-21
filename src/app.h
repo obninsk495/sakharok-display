@@ -4,7 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#define FW_VERSION "0.1.1"
+#define FW_VERSION "0.1.2"
 
 // ---------- Настройки (хранятся в NVS) ----------
 struct Settings {
