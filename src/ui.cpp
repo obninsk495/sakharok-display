@@ -188,7 +188,9 @@ static void drawTopBar(const Snap &s, uint32_t now) {
   }
   if (WiFi.status() != WL_CONNECTED) {
     textR(472, 22, "нет Wi-Fi", COL_LOW);
-  } else if (s.n && timeValid()) {
+  } else if (!timeValid() || (s.n && s.last.t > now)) {
+    textR(472, 22, "проверьте время", COL_LOW);
+  } else if (s.n) {
     int age = (int)((now - s.last.t) / 60);
     if (age < 1) strcpy(b, "только что");
     else snprintf(b, sizeof b, "%d мин назад", age);
@@ -197,10 +199,9 @@ static void drawTopBar(const Snap &s, uint32_t now) {
     textR(472, 22, "ошибка", COL_LOW);
   }
   if (g_alarm.snoozed && g_alarm.kind != AK_NONE) {
-    time_t t = g_alarm.snoozeUntil;
-    struct tm lt;
-    localtime_r(&t, &lt);
-    snprintf(b, sizeof b, "отложено до %02d:%02d", lt.tm_hour, lt.tm_min);
+    uint32_t tick = alarmSeconds();
+    uint32_t left = g_alarm.snoozeUntil > tick ? g_alarm.snoozeUntil - tick : 0;
+    snprintf(b, sizeof b, "пауза %u мин", (unsigned)((left + 59) / 60));
     textC(240, 22, b, COL_HIGH);
   }
 }
@@ -294,7 +295,13 @@ static void drawMain(const Snap &s, uint32_t now) {
     }
     return;
   }
-  bool stale = timeValid() && now - s.last.t > 15 * 60;
+  if (!timeValid() || s.last.t > now) {
+    gfx->setFont(u8g2_font_10x20_t_cyrillic);
+    textC(240, 130, "Время измерения не подтверждено", COL_LOW);
+    textC(240, 165, "Проверьте данные на телефоне", COL_TEXT);
+    return;
+  }
+  bool stale = !readingFresh(now, s.last.t);
   uint16_t col = stale ? COL_DIM : bgColor(s.last.sgv, uLow, low, high, uHigh);
   drawBigBg(s, now, 175, 140, col, stale);
   if (!stale) {
@@ -316,7 +323,8 @@ static void drawAlarm(const Snap &s, uint32_t now) {
   if (g_alarm.kind == AK_STALE) {
     gfx->setFont(u8g2_font_inr24_t_cyrillic);
     char b[48];
-    if (s.n && timeValid()) snprintf(b, sizeof b, "Последнее значение %d мин назад", (int)((now - s.last.t) / 60));
+    if (!timeValid() || (s.n && s.last.t > now)) strcpy(b, "Проверьте время");
+    else if (s.n) snprintf(b, sizeof b, "Замер %d мин назад", (int)((now - s.last.t) / 60));
     else strcpy(b, "Данные не приходят");
     textC(240, 125, b, C565(255, 255, 255));
     if (WiFi.status() != WL_CONNECTED) textC(240, 165, "Нет Wi-Fi", C565(255, 255, 0));
@@ -324,7 +332,7 @@ static void drawAlarm(const Snap &s, uint32_t now) {
       gfx->setFont(u8g2_font_10x20_t_cyrillic);
       textC(240, 165, s.err, C565(255, 255, 0));
     }
-  } else if (s.n) {
+  } else if (s.n && readingFresh(now, s.last.t)) {
     String v = fmtBg(s.last.sgv, s.mmol);
     gfx->setFont(u8g2_font_logisoso92_tn);
     int w = textW(v.c_str());
@@ -431,8 +439,8 @@ void uiLoop() {
   Snap s;
   snapshot(s);
   gfx->fillScreen(COL_BG);
-  if (s_portal) drawPortal();
-  else if (alarmShown) drawAlarm(s, now);
+  if (alarmShown) drawAlarm(s, now);
+  else if (s_portal) drawPortal();
   else if (s_page == PG_INFO) drawInfo(s, now);
   else drawMain(s, now);
   gfx->flush();
