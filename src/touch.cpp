@@ -7,6 +7,8 @@
 #define TP_SCL 8
 
 static bool s_ok = false;
+uint8_t g_touchRaw[8];
+uint32_t g_touchReads = 0, g_touchHits = 0;
 
 bool touchBegin() {
   Wire.begin(TP_SDA, TP_SCL, 400000);
@@ -24,7 +26,9 @@ static bool readRaw(int &x, int &y) {
   if (Wire.endTransmission() != 0) return false;
   if (Wire.requestFrom(TP_ADDR, 8) != 8) return false;
   for (int i = 0; i < 8; i++) d[i] = Wire.read();
+  g_touchReads++;
   int num = d[1];
+  if (num) { memcpy(g_touchRaw, d, 8); g_touchHits++; }
   if (num == 0 || num > 2) return false;
   x = ((d[2] & 0x0F) << 8) | d[3];
   y = ((d[4] & 0x0F) << 8) | d[5];

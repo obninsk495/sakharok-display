@@ -42,7 +42,6 @@ static int getJson(const String &path, JsonDocument &doc, JsonDocument &filter) 
   WiFiClientSecure sec;
   WiFiClient plain;
   HTTPClient http;
-  http.useHTTP10(true);
   http.setTimeout(15000);
   http.setConnectTimeout(10000);
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
@@ -55,11 +54,21 @@ static int getJson(const String &path, JsonDocument &doc, JsonDocument &filter) 
   }
   if (!ok) return -100;
   http.addHeader("Accept", "application/json");
+  uint32_t t0 = millis();
   int code = http.GET();
+  size_t bodyLen = 0;
   if (code == 200) {
-    DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
-    if (e) code = -200;
+    // Читаем ответ целиком (HTTPClient сам разбирает chunked и Content-Length), потом разбираем JSON.
+    String body = http.getString();
+    bodyLen = body.length();
+    DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter));
+    if (e) {
+      Serial.printf("[ns] json error: %s (body %u bytes, starts: %.40s)\n", e.c_str(), (unsigned)bodyLen, body.c_str());
+      code = -200;
+    }
   }
+  Serial.printf("[ns] GET %s -> %d (%u bytes, %u ms, heap %u)\n", path.substring(0, 60).c_str(), code,
+                (unsigned)bodyLen, (unsigned)(millis() - t0), (unsigned)ESP.getFreeHeap());
   http.end();
   return code;
 }
@@ -159,6 +168,11 @@ static bool fetchEntries() {
     if (m && tmp[m - 1].t == tmp[i].t) { tmp[m - 1] = tmp[i]; continue; }
     tmp[m++] = tmp[i];
   }
+  if (m > 0)
+    Serial.printf("[ns] %d readings, last sgv %d at %u (now %u, age %d s)\n", m, tmp[m - 1].sgv,
+                  (unsigned)tmp[m - 1].t, (unsigned)nowSec(), (int)(nowSec() - tmp[m - 1].t));
+  else
+    Serial.println("[ns] 0 readings");
   xSemaphoreTake(g_nsMutex, portMAX_DELAY);
   if (m > 0) {
     memcpy(g_ns.r, tmp, sizeof(Reading) * m);
