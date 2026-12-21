@@ -14,10 +14,10 @@ static Arduino_Canvas *gfx = nullptr;
 #define C565(r, g, b) ((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 static const uint16_t COL_BG = C565(0, 0, 0);
 static const uint16_t COL_TEXT = C565(235, 235, 235);
-static const uint16_t COL_DIM = C565(130, 130, 130);
-static const uint16_t COL_GRID = C565(45, 45, 45);
-static const uint16_t COL_BAND = C565(10, 45, 20);
-static const uint16_t COL_OK = C565(60, 220, 90);
+static const uint16_t COL_DIM = C565(156, 179, 198);
+static const uint16_t COL_GRID = C565(37, 61, 77);
+static const uint16_t COL_BAND = C565(9, 54, 53);
+static const uint16_t COL_OK = C565(74, 241, 175);
 static const uint16_t COL_HIGH = C565(255, 210, 40);
 static const uint16_t COL_UHIGH = C565(255, 140, 30);
 static const uint16_t COL_LOW = C565(255, 70, 60);
@@ -26,6 +26,9 @@ static const uint16_t COL_ALARM = C565(150, 0, 0);
 static const uint16_t COL_BTN = C565(40, 40, 40);
 
 enum Page { PG_MAIN, PG_INFO };
+static int s_view = -1; // -1: по расписанию, 0: день, 1: ночь, 2: график
+static uint32_t s_viewAt = 0;
+static bool s_redraw = true;
 static Page s_page = PG_MAIN;
 static uint32_t s_pageAt = 0;
 static uint32_t s_wakeUntil = 0;
@@ -176,107 +179,156 @@ static String fmtDelta(int d, bool mmol) {
   return String(b);
 }
 
-static void drawTopBar(const Snap &s, uint32_t now) {
-  gfx->setFont(u8g2_font_10x20_t_cyrillic);
+// Три представления одного снимка. Координаты в пикселях 480 x 320.
+static const uint16_t UI_INK = C565(5, 14, 26), UI_TILE = C565(14, 33, 50);
+static const uint16_t UI_ICE = C565(91, 214, 242), UI_GOLD = C565(255, 169, 72);
+
+static int viewIndex() {
+  return s_view < 0 ? (isNight() ? 1 : 0) : s_view;
+}
+
+static void smallFont() { gfx->setFont(u8g2_font_10x20_t_cyrillic); }
+
+static void headerBar(const Snap &s, uint32_t now, int view) {
+  smallFont();
   char b[48];
-  if (timeValid()) {
-    time_t t = now;
-    struct tm lt;
-    localtime_r(&t, &lt);
-    snprintf(b, sizeof b, "%02d:%02d", lt.tm_hour, lt.tm_min);
-    textAt(8, 22, b, COL_TEXT);
-  }
-  if (WiFi.status() != WL_CONNECTED) {
-    textR(472, 22, "нет Wi-Fi", COL_LOW);
-  } else if (!timeValid() || (s.n && s.last.t > now)) {
-    textR(472, 22, "проверьте время", COL_LOW);
-  } else if (s.n) {
-    int age = (int)((now - s.last.t) / 60);
-    if (age < 1) strcpy(b, "только что");
-    else snprintf(b, sizeof b, "%d мин назад", age);
-    textR(472, 22, b, age < 6 ? COL_DIM : (age < 15 ? COL_HIGH : COL_LOW));
-  } else if (s.err[0]) {
-    textR(472, 22, "ошибка", COL_LOW);
+  uint16_t accent = view == 1 ? UI_GOLD : UI_ICE;
+  time_t t = now;
+  struct tm lt;
+  localtime_r(&t, &lt);
+  snprintf(b, sizeof b, "%02d:%02d", lt.tm_hour, lt.tm_min);
+  textAt(14, 23, timeValid() ? b : "--:--", view == 1 ? UI_GOLD : COL_TEXT);
+  if (WiFi.status() != WL_CONNECTED) textAt(77, 23, "нет сети", COL_LOW);
+  else {
+    int bars = WiFi.RSSI() > -62 ? 3 : (WiFi.RSSI() > -78 ? 2 : 1);
+    for (int i = 0; i < 3; i++)
+      gfx->fillRoundRect(79 + 7*i, 17 - i*5, 5, 6 + i*5, 2, i < bars ? accent : COL_GRID);
   }
   if (g_alarm.snoozed && g_alarm.kind != AK_NONE) {
     uint32_t tick = alarmSeconds();
     uint32_t left = g_alarm.snoozeUntil > tick ? g_alarm.snoozeUntil - tick : 0;
-    snprintf(b, sizeof b, "пауза %u мин", (unsigned)((left + 59) / 60));
-    textC(240, 22, b, COL_HIGH);
+    snprintf(b, sizeof b, "Пауза %u м", (unsigned)((left + 59) / 60));
+    textC(216, 23, b, COL_HIGH);
+  } else {
+    for (int i = 0; i < 3; i++) {
+      int x = 219 + i*20;
+      if (view == i) gfx->fillRoundRect(x-7, 12, 15, 6, 3, accent);
+      else gfx->fillCircle(x, 15, 3, COL_DIM);
+    }
+  }
+  if (!timeValid() || (s.n && s.last.t > now)) textR(465, 23, "Сбой времени", COL_LOW);
+  else if (s.n) {
+    unsigned age = (now - s.last.t) / 60;
+    snprintf(b, sizeof b, "%u мин назад", age);
+    textR(465, 23, age ? b : "только что", !readingFresh(now, s.last.t) ? COL_LOW : age >= 6 ? COL_HIGH : accent);
   }
 }
 
-static void drawGraph(const Snap &s, uint32_t now, int y0, int h, int uLow, int low, int high, int uHigh) {
-  const int MIN_MG = 40, MAX_MG = 300;
-  auto Y = [&](int mg) {
-    mg = constrain(mg, MIN_MG, MAX_MG);
-    return y0 + h - 1 - (mg - MIN_MG) * (h - 1) / (MAX_MG - MIN_MG);
-  };
-  uint32_t span = 3 * 3600, start = now - span;
-  gfx->fillRect(0, Y(high), 480, Y(low) - Y(high), COL_BAND);
-  for (int x = 0; x < 480; x += 8) {
-    gfx->drawFastHLine(x, Y(uLow), 4, C565(110, 30, 30));
-    gfx->drawFastHLine(x, Y(uHigh), 4, C565(110, 80, 20));
-  }
-  // часовые отметки
-  if (timeValid()) {
-    uint32_t hr = (start / 3600 + 1) * 3600;
-    for (; hr < now; hr += 3600) {
-      int x = (int)((hr - start) * 479ULL / span);
-      gfx->drawFastVLine(x, y0, h, COL_GRID);
-    }
-  }
-  for (int i = 0; i < s.n; i++) {
+static void plot(const Snap &s, uint32_t now, bool full, int ul, int lo, int hi, int uh) {
+  const int left = full ? 68 : 14, right = 465;
+  const int top = full ? 111 : 228, bottom = full ? 251 : 276;
+  const uint32_t start = now - 10800;
+  int floorMg = min(40, ul), ceilMg = max(240, uh);
+  for (int i = 0; i < s.n; ++i) {
     const Reading &r = s_graph[i];
-    if (r.t < start || r.t > now + 60) continue;
-    int x = (int)((r.t - start) * 479ULL / span);
-    gfx->fillCircle(x, Y(r.sgv), 2, bgColor(r.sgv, uLow, low, high, uHigh));
+    if (r.t < start || r.t > now) continue;
+    if (r.sgv < floorMg) floorMg = r.sgv;
+    if (r.sgv > ceilMg) ceilMg = r.sgv;
+  }
+  auto Y = [&](int mg) { return bottom - (mg-floorMg)*(bottom-top)/(ceilMg-floorMg); };
+  auto X = [&](uint32_t t) { return left + int((t-start)*(right-left)/10800); };
+  if (hi > lo) gfx->fillRect(left, Y(hi), right-left+1, max(1, Y(lo)-Y(hi)), COL_BAND);
+  smallFont();
+  for (int j=0; j<2; ++j) {
+    int limit = j ? hi : lo;
+    int y = Y(limit);
+    for (int x = left; x < right-4; x += 9) gfx->drawFastHLine(x, y, 4, C565(58,135,125));
+    if (full && Y(lo)-Y(hi) >= 21) textR(left-8, y+6, fmtBg(limit,s.mmol).c_str(), COL_DIM);
+  }
+  for (uint32_t tick = (start/3600+1)*3600; tick < now; tick += 3600) {
+    int x = X(tick);
+    gfx->drawFastVLine(x, top, bottom-top+1, COL_GRID);
+    if (full) {
+      time_t t = tick;
+      struct tm lt;
+      localtime_r(&t, &lt);
+      char label[12];
+      snprintf(label, sizeof label, "%02d:00", lt.tm_hour);
+      textC(min(x,450), 278, label, COL_DIM);
+    }
+  }
+  const Reading *prev = nullptr;
+  for (int i=0; i<s.n; ++i) {
+    const Reading &r = s_graph[i];
+    if (r.t < start || r.t > now) continue;
+    int x = X(r.t), y = Y(r.sgv);
+    uint16_t c = bgColor(r.sgv, ul, lo, hi, uh);
+    // Не соединяем точки через пропущенный пятиминутный замер.
+    if (prev && r.t > prev->t && r.t-prev->t <= 420)
+      thickLine(X(prev->t), Y(prev->sgv), x, y, full ? 3 : 2, c);
+    if (i == s.n-1) gfx->fillCircle(x, y, 6, COL_TEXT);
+    gfx->fillCircle(x, y, i == s.n-1 ? 4 : full ? 3 : 2, c);
+    prev = &r;
   }
 }
 
-static void drawInfoRow(const Snap &s, uint32_t now, int y) {
-  gfx->setFont(u8g2_font_10x20_t_cyrillic);
-  char b[64];
-  int x = 8;
-  if (s.haveDs) {
-    if (!isnan(s.iob)) { snprintf(b, sizeof b, "Инсулин %.2f ЕД", s.iob); textAt(x, y, b, COL_TEXT); x += textW(b) + 22; }
-    if (!isnan(s.cob)) { snprintf(b, sizeof b, "Угл %.0f г", s.cob); textAt(x, y, b, COL_TEXT); x += textW(b) + 22; }
-    if (!isnan(s.res)) { snprintf(b, sizeof b, "Помпа %.0f ЕД", s.res); textAt(x, y, b, COL_TEXT); }
-    x = 8;
-    y += 24;
-    if (s.loopT && timeValid()) {
-      int age = (int)((now - s.loopT) / 60);
-      if (age < 0) age = 0;
-      snprintf(b, sizeof b, "Петля %d мин", age);
-      textAt(x, y, b, age < 10 ? COL_DIM : COL_HIGH);
-      x += textW(b) + 22;
-    }
-    if (s.phoneBat >= 0) {
-      snprintf(b, sizeof b, "Телефон %d%%", s.phoneBat);
-      textAt(x, y, b, s.phoneBat > 20 ? COL_DIM : COL_LOW);
-      x += textW(b) + 22;
-    }
-    if (s.pumpBat >= 0) {
-      snprintf(b, sizeof b, "Бат. помпы %d%%", s.pumpBat);
-      textAt(x, y, b, s.pumpBat > 20 ? COL_DIM : COL_LOW);
-    }
-  } else if (s.err[0]) {
-    textAt(x, y, s.err, COL_LOW);
+static void telemetry(const Snap &s, uint32_t now) {
+  smallFont();
+  char b[48];
+  if (s.loopT && s.loopT <= now) {
+    unsigned age = (now-s.loopT)/60;
+    snprintf(b,sizeof b,"Петля %u м",age);
+    textAt(12,307,b,age < 10 ? COL_DIM : COL_HIGH);
+  } else textAt(12,307,"Петля --",COL_DIM);
+  if (s.phoneBat >= 0) {
+    snprintf(b,sizeof b,"Телефон %d%%",s.phoneBat);
+    textC(241,307,b,s.phoneBat <= 20 ? COL_LOW : COL_DIM);
+  }
+  if (s.pumpBat >= 0) {
+    snprintf(b,sizeof b,"Помпа %d%%",s.pumpBat);
+    textR(465,307,b,s.pumpBat <= 20 ? COL_LOW : COL_DIM);
   }
 }
 
-static void drawBigBg(const Snap &s, uint32_t now, int cx, int baseY, uint16_t col, bool stale) {
-  String v = fmtBg(s.last.sgv, s.mmol);
-  gfx->setFont(u8g2_font_logisoso92_tn);
-  int w = textW(v.c_str());
-  textAt(cx - w / 2, baseY, v.c_str(), col);
-  if (stale) thickLine(cx - w / 2 - 6, baseY - 46, cx + w / 2 + 6, baseY - 46, 6, COL_DIM);
+static void metric(int i, const char *label, float value, const char *format) {
+  int x = 12 + 154*i;
+  gfx->fillRoundRect(x,163,148,55,10,UI_TILE);
+  smallFont();
+  textC(x+74,184,label,UI_ICE);
+  char b[40];
+  snprintf(b,sizeof b,format,value);
+  textC(x+74,208,!isfinite(value) || textW(b)>138 ? "--" : b,COL_TEXT);
+}
+
+// Крупные сегменты без дополнительного шрифта и буфера кадра.
+static void bedside(const String &v, uint16_t c) {
+  static const uint8_t mask[] = {63,6,91,79,102,109,125,7,127,111};
+  int digits = v.length() - (v.indexOf('.') >= 0 ? 1 : 0);
+  int step = digits == 2 ? 132 : 98;
+  int x = (338 - step*digits - (v.indexOf('.') >= 0 ? 24 : 0))/2;
+  for (unsigned i=0; i<v.length(); ++i) {
+    if (v[i]=='.') { gfx->fillCircle(x+12,228,10,c); x+=24; continue; }
+    if (v[i]<'0' || v[i]>'9') continue;
+    uint8_t m = mask[v[i]-'0'];
+    auto h = [&](int y){ gfx->fillRoundRect(x+14,y,step-28,19,9,c); };
+    auto vert = [&](int dx,int y){ gfx->fillRoundRect(x+dx,y,19,78,9,c); };
+    if (m&1) h(54);
+    if (m&2) vert(step-24,65);
+    if (m&4) vert(step-24,151);
+    if (m&8) h(221);
+    if (m&16) vert(5,151);
+    if (m&32) vert(5,65);
+    if (m&64) h(138);
+    x+=step;
+  }
 }
 
 static void drawMain(const Snap &s, uint32_t now) {
   int uLow, low, high, uHigh;
   alarmThresholds(uLow, low, high, uHigh);
-  drawTopBar(s, now);
+  int view = viewIndex();
+  if (view != 1) gfx->fillScreen(UI_INK);
+  headerBar(s, now, view);
   if (!s.n) {
     gfx->setFont(u8g2_font_inr24_t_cyrillic);
     if (g_set.nsUrl.length() == 0) {
@@ -301,18 +353,60 @@ static void drawMain(const Snap &s, uint32_t now) {
     textC(240, 165, "Проверьте данные на телефоне", COL_TEXT);
     return;
   }
-  bool stale = !readingFresh(now, s.last.t);
-  uint16_t col = stale ? COL_DIM : bgColor(s.last.sgv, uLow, low, high, uHigh);
-  drawBigBg(s, now, 175, 140, col, stale);
-  if (!stale) {
-    drawTrend(390, 78, s.last.dir, col);
-    if (s.deltaMg != INT16_MIN) {
-      gfx->setFont(u8g2_font_inr24_t_cyrillic);
-      textC(390, 150, fmtDelta(s.deltaMg, s.mmol).c_str(), COL_TEXT);
-    }
+  if (!readingFresh(now, s.last.t)) {
+    gfx->setFont(u8g2_font_inr24_t_cyrillic);
+    textC(240,130,"Нет свежих данных",COL_LOW);
+    smallFont();
+    textC(240,177,"Проверьте данные на телефоне",COL_TEXT);
+    return;
   }
-  drawInfoRow(s, now, 182);
-  drawGraph(s, now, 222, 98, uLow, low, high, uHigh);
+  String v = fmtBg(s.last.sgv,s.mmol);
+  const char *unit = s.mmol ? "ммоль/л" : "мг/дл";
+  uint16_t c = bgColor(s.last.sgv,uLow,low,high,uHigh);
+  uint16_t accent = view == 1 && c == COL_OK ? UI_GOLD : c;
+  String d = s.deltaMg == INT16_MIN ? String("--") : fmtDelta(s.deltaMg,s.mmol);
+  if (view == 2) {
+    gfx->setFont(u8g2_font_inr38_t_cyrillic);
+    textC(80,87,v.c_str(),c);
+    smallFont();
+    textAt(158,82,unit,COL_DIM);
+    textR(465,82,"3 ч",UI_ICE);
+    textC(355,82,d.c_str(),COL_TEXT);
+    if (s.last.dir >= 1 && s.last.dir <= 7) {
+      int dir = s.last.dir;
+      if (dir == 1 || dir == 7) {
+        arrow(255,70,dir == 1 ? -90 : 90,24,c);
+        arrow(278,70,dir == 1 ? -90 : 90,24,c);
+      } else arrow(267,70,(dir-4)*45,34,c);
+    }
+    plot(s,now,true,uLow,low,high,uHigh);
+    telemetry(s,now);
+    return;
+  }
+  bool night = view == 1;
+  if (night) bedside(v,accent);
+  else {
+    gfx->setFont(u8g2_font_logisoso92_tn);
+    textC(157,130,v.c_str(),accent);
+  }
+  smallFont();
+  textC(night ? 169 : 157,night ? 278 : 153,unit,night ? UI_GOLD : COL_DIM);
+  int cy = night ? 112 : 76;
+  if (s.last.dir >= 1 && s.last.dir <= 7) drawTrend(399,cy,s.last.dir,accent);
+  else textC(399,cy+6,"--",COL_DIM);
+  gfx->setFont(u8g2_font_inr24_t_cyrillic);
+  if (textW(d.c_str()) > 144) smallFont();
+  textC(399,night ? 213 : 151,d.c_str(),night ? UI_GOLD : COL_TEXT);
+  if (night) {
+    smallFont();
+    textC(399,278,c==COL_OK ? "Ночь" : (s.last.sgv<=low ? "Низкий" : "Высокий"),accent);
+    return;
+  }
+  metric(0,"Инсулин",s.haveDs ? s.iob : NAN,"%.2f ЕД");
+  metric(1,"Углеводы",s.haveDs ? s.cob : NAN,"%.0f г");
+  metric(2,"Резервуар",s.haveDs ? s.res : NAN,"%.0f ЕД");
+  plot(s,now,false,uLow,low,high,uHigh);
+  telemetry(s,now);
 }
 
 static void drawAlarm(const Snap &s, uint32_t now) {
@@ -393,7 +487,26 @@ static void handleTouch(uint32_t now) {
   bool t = s_touchOk && touchRead(x, y);
   bool tap = t && !s_touchWas;
   s_touchWas = t;
+  static int startX, startY, endX, endY;
+  static bool tracking = false;
+  bool active = g_alarm.kind != AK_NONE && !g_alarm.snoozed;
+  if (s_portal || active) tracking = false;
+  if (tracking && t) { endX = x; endY = y; return; }
+  if (tracking && !t) {
+    tracking = false;
+    int dx = endX-startX, dy = endY-startY;
+    if (abs(dx) >= 54 && abs(dx) > abs(dy)) {
+      s_view = (viewIndex() + (dx < 0 ? 1 : 2)) % 3;
+      s_viewAt = millis();
+    } else if (abs(dx) < 20 && abs(dy) < 20) {
+      s_page = PG_INFO;
+      s_pageAt = millis();
+    }
+    s_redraw = true;
+    return;
+  }
   if (!tap) return;
+  s_redraw = true;
   bool wasDark = s_curBright < 30 && millis() > s_wakeUntil && isNight();
   uiWake();
   bool alarmShown = g_alarm.kind != AK_NONE && !g_alarm.snoozed;
@@ -407,10 +520,12 @@ static void handleTouch(uint32_t now) {
     }
     return;
   }
-  if (wasDark) return;  // первое касание ночью только включает подсветку
+  if (wasDark || s_portal) return;  // первое касание ночью только включает подсветку
   if (s_page == PG_MAIN) {
-    s_page = PG_INFO;
-    s_pageAt = millis();
+    startX = endX = x;
+    startY = endY = y;
+    tracking = true;
+    s_redraw = false;
   } else {
     if (y >= 235 && x < 240) {
       if (millis() < s_testUntil) { audioStop(); s_testUntil = 0; }
@@ -424,6 +539,10 @@ static void handleTouch(uint32_t now) {
 
 void uiLoop() {
   uint32_t now = nowSec();
+  if (s_view >= 0 && millis()-s_viewAt >= 60000) {
+    s_view = -1;
+    s_redraw = true;
+  }
   handleTouch(now);
   if (s_page == PG_INFO && millis() - s_pageAt > 30000) s_page = PG_MAIN;
 
@@ -433,7 +552,8 @@ void uiLoop() {
   else setBright(isNight() ? g_set.brightNight : g_set.brightDay);
 
   uint32_t interval = (alarmShown && g_alarm.ringing) ? 250 : 1000;
-  if (millis() - s_lastDraw < interval && !s_touchWas) return;
+  if (!s_redraw && millis() - s_lastDraw < interval) return;
+  s_redraw = false;
   s_lastDraw = millis();
 
   Snap s;
