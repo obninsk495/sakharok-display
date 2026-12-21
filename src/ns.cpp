@@ -248,7 +248,11 @@ static void nsTask(void *) {
   }
 }
 
+void nsInit() { g_nsMutex = xSemaphoreCreateMutex(); }
+
 void nsStart() {
-  g_nsMutex = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(nsTask, "ns", 12288, nullptr, 1, nullptr, 0);
+  static bool started = false;
+  if (started) return;
+  started = true;
+  xTaskCreatePinnedToCore(nsTask, "ns", 12288, nullptr, 1, nullptr, 1);
 }

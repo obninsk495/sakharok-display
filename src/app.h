@@ -4,10 +4,11 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#define FW_VERSION "0.1.2"
+#define FW_VERSION "0.1.3"
 
 // ---------- Настройки (хранятся в NVS) ----------
 struct Settings {
+  String wifiSsid, wifiPass;  // домашний Wi-Fi
   String nsUrl;          // https://xxx.nightscout-...ru
   String nsToken;        // токен только для чтения (необязательно)
   bool useNsThresholds = true;  // брать пороги из Nightscout
@@ -50,7 +51,9 @@ struct NsData {
 };
 extern NsData g_ns;
 extern SemaphoreHandle_t g_nsMutex;
-void nsStart();               // запуск фоновой задачи опроса
+void nsInit();                // создать мьютекс (до всего остального)
+void nsInit();                // создать мьютекс (до всего остального)
+void nsStart();               // запуск фоновой задачи опроса (после подключения Wi-Fi) (после старта Wi-Fi)
 void nsRequestRefresh();      // обновить сейчас
 
 // ---------- Время ----------
@@ -90,8 +93,9 @@ void uiSetPortalInfo(bool active, const char *apName);
 void uiWake();
 
 // ---------- Веб ----------
-void webBegin();
+void webBegin(bool portal);
 void webLoop();
+extern bool g_portal;
 
 // ---------- Утилиты ----------
 String fmtBg(int mg, bool mmol);

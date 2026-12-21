@@ -3,7 +3,6 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
-#include <WiFiManager.h>
 
 static WebServer s_srv(80);
 static bool s_started = false;
@@ -90,6 +89,23 @@ static void handleRoot() {
   b += "<div class=row><a class=btn href='/test'>Тест звука</a><a class=btn href='/refresh'>Обновить сейчас</a></div>";
 
   b += "<form method=post action='/save'>";
+  b += "<h2>Домашний Wi-Fi (2,4 ГГц)</h2>";
+  b += "<label>Сеть</label><input type=text name=ssid list=nets autocapitalize=off autocorrect=off value='" + esc(g_set.wifiSsid) + "'>";
+  b += "<datalist id=nets>";
+  int nn = WiFi.scanComplete();
+  if (nn > 0) {
+    for (int i = 0; i < nn && i < 30; i++) b += "<option value='" + esc(WiFi.SSID(i)) + "'>";
+  }
+  b += "</datalist>";
+  if (nn > 0) {
+    b += "<div class=muted>Найдено: ";
+    for (int i = 0; i < nn && i < 12; i++) { if (i) b += ", "; b += esc(WiFi.SSID(i)); }
+    b += "</div>";
+  } else if (g_portal) {
+    b += "<div class=muted>Поиск сетей… обновите страницу через пару секунд</div>";
+  }
+  b += "<label>Пароль " + String(g_set.wifiPass.length() ? "(задан, оставьте пустым чтобы не менять)" : "") +
+       "</label><input type=password name=wpass autocomplete=off value=''>";
   b += "<h2>Nightscout</h2>";
   b += "<label>Адрес сайта</label><input type=text name=url autocapitalize=off autocorrect=off placeholder='https://...' value='" +
        esc(g_set.nsUrl) + "'>";
@@ -146,6 +162,12 @@ static int argInt(const char *n, int def, int lo, int hi) {
 }
 
 static void handleSave() {
+  String ssid = s_srv.arg("ssid");
+  ssid.trim();
+  String wp = s_srv.arg("wpass");
+  bool wifiChanged = false;
+  if (ssid.length() && ssid != g_set.wifiSsid) { g_set.wifiSsid = ssid; wifiChanged = true; }
+  if (wp.length()) { g_set.wifiPass = wp; wifiChanged = true; }
   String u = s_srv.arg("url");
   u.trim();
   g_set.nsUrl = u;
@@ -177,7 +199,7 @@ static void handleSave() {
   g_set.touchMap = argInt("tmap", g_set.touchMap, 0, 3);
   settingsSave();
   nsRequestRefresh();
-  if (rotChanged) {
+  if (rotChanged || wifiChanged) {
     redirectHome("Сохранено, перезапуск…");
     delay(500);
     ESP.restart();
@@ -185,11 +207,13 @@ static void handleSave() {
   redirectHome("Сохранено");
 }
 
-void webBegin() {
+void webBegin(bool portal) {
   if (s_started) return;
   s_started = true;
-  MDNS.begin("sakharok");
-  MDNS.addService("http", "tcp", 80);
+  if (!portal) {
+    MDNS.begin("sakharok");
+    MDNS.addService("http", "tcp", 80);
+  }
   s_srv.on("/", HTTP_GET, handleRoot);
   s_srv.on("/save", HTTP_POST, handleSave);
   s_srv.on("/snooze", HTTP_GET, []() {
@@ -213,11 +237,20 @@ void webBegin() {
   s_srv.on("/wifi", HTTP_GET, []() {
     redirectHome("Wi-Fi сброшен, подключитесь к сети Sakharok-Setup");
     delay(500);
-    WiFiManager wm;
-    wm.resetSettings();
+    g_set.wifiSsid = "";
+    g_set.wifiPass = "";
+    settingsSave();
     ESP.restart();
   });
-  s_srv.onNotFound([]() { s_srv.send(404, "text/plain", "404"); });
+  s_srv.onNotFound([]() {
+    // в режиме настройки любые адреса ведут на страницу настройки (captive portal)
+    if (g_portal) {
+      s_srv.sendHeader("Location", "http://192.168.4.1/", true);
+      s_srv.send(302, "text/plain", "");
+    } else {
+      s_srv.send(404, "text/plain", "404");
+    }
+  });
   s_srv.begin();
 }
 

@@ -6,7 +6,9 @@ Settings g_set;
 
 void settingsLoad() {
   Preferences p;
-  p.begin("cfg", true);
+  if (!p.begin("cfg", true)) return;  // первый запуск: настроек ещё нет
+  g_set.wifiSsid = p.getString("ssid", "");
+  g_set.wifiPass = p.getString("wpass", "");
   g_set.nsUrl = p.getString("url", "");
   g_set.nsToken = p.getString("tok", "");
   g_set.useNsThresholds = p.getBool("useNs", true);
@@ -35,6 +37,8 @@ void settingsLoad() {
 void settingsSave() {
   Preferences p;
   p.begin("cfg", false);
+  p.putString("ssid", g_set.wifiSsid);
+  p.putString("wpass", g_set.wifiPass);
   p.putString("url", g_set.nsUrl);
   p.putString("tok", g_set.nsToken);
   p.putBool("useNs", g_set.useNsThresholds);

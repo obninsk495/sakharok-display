@@ -54,7 +54,7 @@ void uiBegin() {
   gfx = new Arduino_Canvas(320, 480, panel, 0, 0, g_set.rotation == 3 ? 3 : 1);
   ledcAttach(PIN_BL, 5000, 8);
   ledcWrite(PIN_BL, 0);
-  gfx->begin();
+  if (!gfx->begin()) Serial.println("[ui] gfx begin FAILED");
   gfx->setUTF8Print(true);
   gfx->fillScreen(COL_BG);
   gfx->flush();
@@ -373,11 +373,11 @@ static void drawPortal() {
   gfx->setFont(u8g2_font_inr24_t_cyrillic);
   textC(240, 140, s_apName, COL_OK);
   gfx->setFont(u8g2_font_10x20_t_cyrillic);
-  textC(240, 185, "2. Откроется страница настройки.", COL_DIM);
+  textC(240, 185, "2. Должна открыться страница настройки.", COL_DIM);
   textC(240, 210, "Если не открылась — зайдите на", COL_DIM);
   textC(240, 240, "http://192.168.4.1", COL_TEXT);
-  textC(240, 280, "Выберите домашнюю сеть 2,4 ГГц и", COL_DIM);
-  textC(240, 304, "впишите адрес Nightscout", COL_DIM);
+  textC(240, 280, "Впишите домашний Wi-Fi 2,4 ГГц", COL_DIM);
+  textC(240, 304, "и адрес Nightscout, нажмите «Сохранить»", COL_DIM);
 }
 
 static void handleTouch(uint32_t now) {

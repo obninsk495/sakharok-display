@@ -2,96 +2,93 @@
 // Только чтение данных. Никакого управления помпой или петлёй.
 #include "app.h"
 #include <WiFi.h>
-#include <WiFiManager.h>
+#include <DNSServer.h>
 #include <time.h>
 
 static const char *AP_NAME = "Sakharok-Setup";
-static WiFiManager wm;
-static WiFiManagerParameter *p_url, *p_tok;
-static bool s_portal = false;
+static DNSServer s_dns;
+bool g_portal = false;
 static bool s_webUp = false;
+static bool s_everConnected = false;
 static uint32_t s_lastAlarmCheck = 0;
 
-static void onSaveParams() {
-  String u = p_url->getValue();
-  u.trim();
-  if (u.length()) g_set.nsUrl = u;
-  String t = p_tok->getValue();
-  t.trim();
-  if (t.length()) g_set.nsToken = t;
-  settingsSave();
-  nsRequestRefresh();
-}
-
+// Точка доступа для настройки. Если домашняя сеть задана, плата продолжает к ней подключаться.
 static void startPortal() {
-  s_portal = true;
-  uiSetPortalInfo(true, AP_NAME);
-  wm.startConfigPortal(AP_NAME);
+  if (g_portal) return;
+  g_portal = true;
+  Serial.println("[wifi] portal start");
+  WiFi.mode(g_set.wifiSsid.length() ? WIFI_AP_STA : WIFI_AP);
   WiFi.setSleep(false);
+  WiFi.softAP(AP_NAME);
+  delay(100);
+  s_dns.start(53, "*", WiFi.softAPIP());
+  WiFi.scanNetworks(true);
+  uiSetPortalInfo(true, AP_NAME);
+  webBegin(true);
+  s_webUp = true;
 }
 
 void setup() {
   Serial.begin(115200);
   delay(1500);  // дать USB-консоли подключиться
   Serial.println("[boot] " FW_VERSION);
-  Serial.printf("[boot] psram %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
+  nsInit();
   settingsLoad();
-  Serial.println("[boot] settings ok");
-  nsStart();
-  Serial.println("[boot] ns task ok");
   uiBegin();
-  Serial.println("[boot] ui ok");
   audioBegin();
-  Serial.println("[boot] audio ok");
+  Serial.println("[boot] ui+audio ok");
 
   setenv("TZ", "MSK-3", 1);
   tzset();
 
-  Serial.println("[boot] wifi mode...");
-  WiFi.mode(WIFI_STA);
-  Serial.println("[boot] wifi mode ok");
-  // Без энергосбережения Wi-Fi: на ESP32-S3 с PSRAM пробуждение радио во время записи во флеш роняет плату
-  WiFi.setSleep(false);
+  WiFi.persistent(false);
   WiFi.setHostname("sakharok");
-  WiFi.setAutoReconnect(true);
-
-  p_url = new WiFiManagerParameter("nsurl", "Адрес Nightscout (https://...)", g_set.nsUrl.c_str(), 120);
-  p_tok = new WiFiManagerParameter("nstok", "Токен только для чтения (если нужен)", "", 100);
-  wm.addParameter(p_url);
-  wm.addParameter(p_tok);
-  wm.setSaveParamsCallback(onSaveParams);
-  wm.setConfigPortalBlocking(false);
-  wm.setTitle("Сахарок-дисплей");
-  wm.setShowInfoUpdate(false);
-  wm.setBreakAfterConfig(true);
-
-  Serial.println("[boot] wm params ok");
-  if (wm.getWiFiIsSaved()) {
-    Serial.println("[boot] wifi saved, connecting");
-    WiFi.begin();  // сохранённая сеть; переподключаемся бесконечно
-  } else {
+  if (g_set.wifiSsid.length() == 0) {
     startPortal();
+  } else {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(g_set.wifiSsid.c_str(), g_set.wifiPass.c_str());
+    Serial.printf("[wifi] connecting to %s\n", g_set.wifiSsid.c_str());
   }
-  Serial.println("[boot] setup done");
   configTzTime("MSK-3", "pool.ntp.org", "time.google.com", "ntp1.vniiftri.ru");
+  Serial.println("[boot] setup done");
 }
 
 void loop() {
-  if (s_portal) {
-    wm.process();
-    if (WiFi.status() == WL_CONNECTED) {
-      wm.stopConfigPortal();
-      s_portal = false;
-      uiSetPortalInfo(false, nullptr);
-      WiFi.mode(WIFI_STA);
-      WiFi.setSleep(false);
+  if (g_portal) s_dns.processNextRequest();
+
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected && !s_everConnected) {
+    s_everConnected = true;
+    Serial.printf("[wifi] connected, ip %s\n", WiFi.localIP().toString().c_str());
+    if (!s_webUp) {
+      webBegin(false);
+      s_webUp = true;
     }
-  }
-  if (!s_webUp && WiFi.status() == WL_CONNECTED && !s_portal) {
-    s_webUp = true;
-    webBegin();
+    nsStart();
     nsRequestRefresh();
   }
+  // не удаётся подключиться 3 минуты после включения — открываем точку настройки (подключение продолжается)
+  if (!s_everConnected && !g_portal && millis() > 180000) startPortal();
+  // подключились, пока была открыта точка настройки — закрываем её через минуту
+  static uint32_t connectedAt = 0;
+  if (g_portal && connected && g_set.wifiSsid.length()) {
+    if (!connectedAt) connectedAt = millis();
+    if (millis() - connectedAt > 60000) {
+      Serial.println("[wifi] portal stop");
+      s_dns.stop();
+      WiFi.softAPdisconnect(true);
+      WiFi.mode(WIFI_STA);
+      WiFi.setSleep(false);
+      g_portal = false;
+      uiSetPortalInfo(false, nullptr);
+    }
+  } else {
+    connectedAt = 0;
+  }
+
   webLoop();
   if (millis() - s_lastAlarmCheck >= 1000) {
     s_lastAlarmCheck = millis();
