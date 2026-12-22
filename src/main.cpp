@@ -27,7 +27,10 @@ static void startPortal() {
   delay(100);
   s_dns.start(53, "*", WiFi.softAPIP());
   WiFi.scanNetworks(true);
-  uiSetPortalInfo(true, AP_NAME);
+  // Экран настройки показываем только при первой настройке. Если домашняя сеть уже задана
+  // (сеть пропала), дисплей продолжает показывать сахар и тревоги, а точка настройки
+  // работает в фоне; её имя и пароль видны на экране «Инфо».
+  uiSetPortalInfo(g_set.wifiSsid.length() == 0, AP_NAME);
   webBegin(true);
 }
 
@@ -103,3 +106,4 @@ void loop() {
   uiLoop();
   delay(5);
 }
+

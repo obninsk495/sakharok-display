@@ -343,6 +343,9 @@ static void handleConnection() {
   else if (!wp.length()) { reply("Введите пароль новой сети или отметьте «Сеть без пароля».",400);return; }
   if (wp.length() && (wp.length()<8 || wp.length()>63)) { reply("Пароль WPA должен содержать 8–63 байта.",400);return; }
   String u=s_srv.arg("url");u.trim();
+  // Схему приводим к нижнему регистру (iPhone любит писать «Https://»).
+  int sch=u.indexOf("://");
+  if (sch>0 && sch<=5) { String scheme=u.substring(0,sch); scheme.toLowerCase(); u=scheme+u.substring(sch); }
   if (!u.startsWith("http://") && !u.startsWith("https://")) u="https://"+u;
   while(u.endsWith("/"))u.remove(u.length()-1);
   int scheme=u.indexOf("://");
@@ -431,3 +434,4 @@ void webBegin(bool portal) {
   s_srv.begin();
 }
 void webLoop(){if(s_started)s_srv.handleClient();}
+

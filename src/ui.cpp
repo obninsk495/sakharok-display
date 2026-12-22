@@ -460,6 +460,9 @@ static void drawInfo(const Snap &s, uint32_t now) {
   }
   snprintf(b, sizeof b, "Вход admin: %s", webPassword());
   textAt(12, y, b, COL_TEXT); y += 26;
+  if (g_portal) {
+    textAt(12, y, "Открыта сеть Sakharok-Setup, пароль тот же", COL_HIGH); y += 26;
+  }
   String u = g_set.nsUrl.length() ? g_set.nsUrl : String("(не задан)");
   if (u.length() > 40) u = u.substring(0, 40) + "…";
   snprintf(b, sizeof b, "Nightscout: %s", u.c_str());
@@ -611,3 +614,4 @@ void uiLoop() {
   else drawMain(s, now);
   gfx->flush();
 }
+

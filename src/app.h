@@ -4,7 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#define FW_VERSION "0.2.1-rc1"
+#define FW_VERSION "0.2.1-rc2"
 
 // ---------- Настройки (хранятся в NVS) ----------
 struct Settings {
@@ -104,3 +104,4 @@ extern bool g_portal;
 String fmtBg(int mg, bool mmol);
 int dirFromString(const char *s);
 bool isNight();
+
