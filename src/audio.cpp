@@ -91,6 +91,7 @@ void audioBegin() {
 }
 
 void audioPlay(AlarmKind k, uint32_t maxMs) {
+  if (!s_task) return;
   if (s_busy) {
     s_stop = true;
     for (int i = 0; i < 50 && s_busy; i++) delay(10);

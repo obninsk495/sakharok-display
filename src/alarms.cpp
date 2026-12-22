@@ -133,8 +133,8 @@ void alarmsUpdate() {
     s_snoozeKind = AK_NONE;
     g_alarm.ringing = false;
     s_nextRing = 0;
+    if (s_lastKind != AK_NONE) audioStop();
     s_lastKind = AK_NONE;
-    audioStop();
     return;
   }
 

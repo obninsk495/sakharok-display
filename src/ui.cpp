@@ -145,7 +145,8 @@ static void snapshot(Snap &s) {
   xSemaphoreTake(g_nsMutex, portMAX_DELAY);
   s.n = g_ns.n;
   memcpy(s_graph, g_ns.r, sizeof(Reading) * g_ns.n);
-  s.haveDs = g_ns.haveDs;
+  uint32_t now=nowSec();
+  s.haveDs = g_ns.haveDs && timeValid() && g_ns.dsT && g_ns.dsT<=now && now-g_ns.dsT<900;
   s.iob = g_ns.iob;
   s.cob = g_ns.cob;
   s.res = g_ns.reservoir;
@@ -275,16 +276,16 @@ static void plot(const Snap &s, uint32_t now, bool full, int ul, int lo, int hi,
 static void telemetry(const Snap &s, uint32_t now) {
   smallFont();
   char b[48];
-  if (s.loopT && s.loopT <= now) {
+  if (s.haveDs && s.loopT && s.loopT <= now) {
     unsigned age = (now-s.loopT)/60;
     snprintf(b,sizeof b,"Петля %u м",age);
     textAt(12,307,b,age < 10 ? COL_DIM : COL_HIGH);
   } else textAt(12,307,"Петля --",COL_DIM);
-  if (s.phoneBat >= 0) {
+  if (s.haveDs && s.phoneBat >= 0) {
     snprintf(b,sizeof b,"Телефон %d%%",s.phoneBat);
     textC(241,307,b,s.phoneBat <= 20 ? COL_LOW : COL_DIM);
   }
-  if (s.pumpBat >= 0) {
+  if (s.haveDs && s.pumpBat >= 0) {
     snprintf(b,sizeof b,"Помпа %d%%",s.pumpBat);
     textR(465,307,b,s.pumpBat <= 20 ? COL_LOW : COL_DIM);
   }
@@ -457,12 +458,14 @@ static void drawInfo(const Snap &s, uint32_t now) {
   } else {
     textAt(12, y, "Wi-Fi не подключён", COL_LOW); y += 26;
   }
+  snprintf(b, sizeof b, "Вход admin: %s", webPassword());
+  textAt(12, y, b, COL_TEXT); y += 26;
   String u = g_set.nsUrl.length() ? g_set.nsUrl : String("(не задан)");
   if (u.length() > 40) u = u.substring(0, 40) + "…";
   snprintf(b, sizeof b, "Nightscout: %s", u.c_str());
   textAt(12, y, b, COL_DIM); y += 26;
-  if (s.err[0]) { textAt(12, y, s.err, COL_LOW); y += 26; }
-  if (!s_touchOk) { textAt(12, y, "Сенсор не найден", COL_LOW); y += 26; }
+  if (s.err[0] && y <= 223) { textAt(12, y, s.err, COL_LOW); y += 26; }
+  if (!s_touchOk && y <= 223) { textAt(12, y, "Сенсор не найден", COL_LOW); y += 26; }
   button(10, 240, 150, 70, millis() < s_testUntil ? "Стоп" : "Звук", COL_BTN, COL_TEXT);
   button(165, 240, 150, 70, "Поворот", COL_BTN, COL_TEXT);
   button(320, 240, 150, 70, "Назад", COL_BTN, COL_TEXT);
@@ -470,17 +473,20 @@ static void drawInfo(const Snap &s, uint32_t now) {
 
 static void drawPortal() {
   gfx->setFont(u8g2_font_inr24_t_cyrillic);
-  textC(240, 50, "Настройка Wi-Fi", COL_TEXT);
+  textC(240,42,"Настройка Wi-Fi",COL_TEXT);
   gfx->setFont(u8g2_font_10x20_t_cyrillic);
-  textC(240, 100, "1. На телефоне подключитесь к Wi-Fi:", COL_DIM);
+  textC(240,83,"Подключите телефон к сети",COL_DIM);
   gfx->setFont(u8g2_font_inr24_t_cyrillic);
-  textC(240, 140, s_apName, COL_OK);
+  textC(240,115,s_apName,COL_OK);
   gfx->setFont(u8g2_font_10x20_t_cyrillic);
-  textC(240, 185, "2. Должна открыться страница настройки.", COL_DIM);
-  textC(240, 210, "Если не открылась — зайдите на", COL_DIM);
-  textC(240, 240, "http://192.168.4.1", COL_TEXT);
-  textC(240, 280, "Впишите домашний Wi-Fi 2,4 ГГц", COL_DIM);
-  textC(240, 304, "и адрес Nightscout, нажмите «Сохранить»", COL_DIM);
+  textC(240,145,"Пароль Wi-Fi и входа:",COL_TEXT);
+  gfx->setFont(u8g2_font_inr24_t_cyrillic);
+  textC(240,178,webPassword(),COL_OK);
+  gfx->setFont(u8g2_font_10x20_t_cyrillic);
+  textC(240,210,"Откройте в браузере телефона:",COL_DIM);
+  textC(240,235,"http://192.168.4.1",COL_TEXT);
+  textC(240,265,"Логин admin, пароль выше",COL_TEXT);
+  textC(240,297,"Выберите домашнюю сеть 2,4 ГГц",COL_DIM);
 }
 
 extern uint8_t g_touchRaw[8];
@@ -500,6 +506,7 @@ static void handleTouch(uint32_t now) {
   s_touchWas = t;
   static int startX, startY, endX, endY;
   static bool tracking = false;
+  if (g_alarm.kind != AK_NONE) s_testUntil=0;
   bool active = g_alarm.kind != AK_NONE && !g_alarm.snoozed;
   if (s_portal || active) tracking = false;
   static uint32_t lastSeen = 0, startReads = 0, startHits = 0, moves = 0;
@@ -559,7 +566,7 @@ static void handleTouch(uint32_t now) {
   } else {
     if (y >= 235 && x < 162) {
       if (millis() < s_testUntil) { audioStop(); s_testUntil = 0; }
-      else { audioPlay(AK_LOW, 4000); s_testUntil = millis() + 4000; }
+      else if (g_alarm.kind == AK_NONE) { audioPlay(AK_LOW, 4000); s_testUntil = millis() + 4000; }
       s_pageAt = millis();
     } else if (y >= 235 && x < 318) {
       // перевернуть экран на 180° и перезапуститься
