@@ -8,24 +8,30 @@
 static const char *AP_NAME = "Sakharok-Setup";
 static DNSServer s_dns;
 bool g_portal = false;
-static bool s_webUp = false;
-static bool s_everConnected = false;
+static bool s_wasConnected = false;
+static uint32_t s_offlineAt = 0;
 static uint32_t s_lastAlarmCheck = 0;
 
 // Точка доступа для настройки. Если домашняя сеть задана, плата продолжает к ней подключаться.
 static void startPortal() {
   if (g_portal) return;
-  g_portal = true;
   Serial.println("[wifi] portal start");
-  WiFi.mode(g_set.wifiSsid.length() ? WIFI_AP_STA : WIFI_AP);
+  // Сканирование доступно и в мастере настройки.
+  WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
-  WiFi.softAP(AP_NAME);
+  if (!WiFi.softAP(AP_NAME, webPassword())) {
+    Serial.println("[wifi] portal start failed");
+    return;
+  }
+  g_portal = true;
   delay(100);
   s_dns.start(53, "*", WiFi.softAPIP());
   WiFi.scanNetworks(true);
-  uiSetPortalInfo(true, AP_NAME);
+  // Экран настройки показываем только при первой настройке. Если домашняя сеть уже задана
+  // (сеть пропала), дисплей продолжает показывать сахар и тревоги, а точка настройки
+  // работает в фоне; её имя и пароль видны на экране «Инфо».
+  uiSetPortalInfo(g_set.wifiSsid.length() == 0, AP_NAME);
   webBegin(true);
-  s_webUp = true;
 }
 
 void setup() {
@@ -43,6 +49,7 @@ void setup() {
 
   WiFi.persistent(false);
   WiFi.setHostname("sakharok");
+  s_offlineAt = millis();
   if (g_set.wifiSsid.length() == 0) {
     startPortal();
   } else {
@@ -60,18 +67,19 @@ void loop() {
   if (g_portal) s_dns.processNextRequest();
 
   bool connected = WiFi.status() == WL_CONNECTED;
-  if (connected && !s_everConnected) {
-    s_everConnected = true;
+  if (connected && !s_wasConnected) {
     Serial.printf("[wifi] connected, ip %s\n", WiFi.localIP().toString().c_str());
-    if (!s_webUp) {
-      webBegin(false);
-      s_webUp = true;
-    }
-    nsStart();
+    webBegin(false);
     nsRequestRefresh();
   }
-  // не удаётся подключиться 3 минуты после включения — открываем точку настройки (подключение продолжается)
-  if (!s_everConnected && !g_portal && millis() > 180000) startPortal();
+  // Восстановление после потери Wi-Fi и при первом запуске.
+  if (!connected && s_wasConnected) s_offlineAt = millis();
+  s_wasConnected = connected;
+  if (!connected && !g_portal && millis()-s_offlineAt >= 90000) {
+    s_offlineAt = millis();
+    startPortal();
+  }
+  if (connected) nsStart(); // повторить запуск в случае нехватки памяти
   // подключились, пока была открыта точка настройки — закрываем её через минуту
   static uint32_t connectedAt = 0;
   if (g_portal && connected && g_set.wifiSsid.length()) {
@@ -83,6 +91,7 @@ void loop() {
       WiFi.mode(WIFI_STA);
       WiFi.setSleep(false);
       g_portal = false;
+      webBegin(false);
       uiSetPortalInfo(false, nullptr);
     }
   } else {
@@ -97,3 +106,4 @@ void loop() {
   uiLoop();
   delay(5);
 }
+

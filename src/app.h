@@ -4,7 +4,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
-#define FW_VERSION "0.2.0"
+#define FW_VERSION "0.2.1-rc2"
 
 // ---------- Настройки (хранятся в NVS) ----------
 struct Settings {
@@ -39,6 +39,7 @@ struct NsData {
   Reading r[MAX_READINGS];
   int n = 0;                 // по возрастанию времени
   bool haveDs = false;
+  uint32_t dsT = 0; // newest valid device status timestamp
   float iob = NAN, cob = NAN, reservoir = NAN;
   int pumpBat = -1, phoneBat = -1;
   uint32_t loopT = 0;        // время последней работы петли
@@ -94,6 +95,7 @@ void uiSetPortalInfo(bool active, const char *apName);
 void uiWake();
 
 // ---------- Веб ----------
+const char *webPassword();  // пароль точки настройки и локального входа
 void webBegin(bool portal);
 void webLoop();
 extern bool g_portal;
@@ -102,3 +104,4 @@ extern bool g_portal;
 String fmtBg(int mg, bool mmol);
 int dirFromString(const char *s);
 bool isNight();
+

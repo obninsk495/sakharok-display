@@ -10,11 +10,12 @@ SemaphoreHandle_t g_nsMutex;
 static volatile bool s_refresh = true;
 static uint32_t s_lastStatusMs = 0;
 static bool s_statusOk = false;
+static String s_url, s_token; // неизменяемый снимок настроек на срок работы задачи
 
 void nsRequestRefresh() { s_refresh = true; }
 
 static String baseUrl() {
-  String u = g_set.nsUrl;
+  String u = s_url;
   u.trim();
   while (u.endsWith("/")) u.remove(u.length() - 1);
   if (u.length() && !u.startsWith("http")) u = "https://" + u;
@@ -22,9 +23,13 @@ static String baseUrl() {
 }
 
 static String withToken(String path) {
-  if (g_set.nsToken.length()) {
+  if (s_token.length()) {
     path += (path.indexOf('?') >= 0) ? "&token=" : "?token=";
-    path += g_set.nsToken;
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : s_token) {
+      if ((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~') path+=(char)c;
+      else { path+='%';path+=hex[c>>4];path+=hex[c&15]; }
+    }
   }
   return path;
 }
@@ -44,7 +49,8 @@ static int getJson(const String &path, JsonDocument &doc, JsonDocument &filter) 
   HTTPClient http;
   http.setTimeout(15000);
   http.setConnectTimeout(10000);
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  // Не пересылать токен на другой сервер по HTTP-редиректу.
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
   bool ok;
   if (url.startsWith("https")) {
     sec.setInsecure();
@@ -63,7 +69,7 @@ static int getJson(const String &path, JsonDocument &doc, JsonDocument &filter) 
     bodyLen = body.length();
     DeserializationError e = deserializeJson(doc, body, DeserializationOption::Filter(filter));
     if (e) {
-      Serial.printf("[ns] json error: %s (body %u bytes, starts: %.40s)\n", e.c_str(), (unsigned)bodyLen, body.c_str());
+      Serial.printf("[ns] json error: %s (body %u bytes)\n", e.c_str(), (unsigned)bodyLen);
       code = -200;
     }
   }
@@ -84,9 +90,10 @@ static int64_t daysFromCivil(int y, unsigned m, unsigned d) {
 
 // "2026-12-21T08:01:02.123Z" -> unix
 static uint32_t parseIso(const char *s) {
-  if (!s) return 0;
+  if (!s || strlen(s)<19) return 0;
   int Y, M, D, h, m, sec;
   if (sscanf(s, "%d-%d-%dT%d:%d:%d", &Y, &M, &D, &h, &m, &sec) != 6) return 0;
+  if(Y<2020 || Y>2100 || M<1 || M>12 || D<1 || D>31 || h<0 || h>23 || m<0 || m>59 || sec<0 || sec>59) return 0;
   int64_t t = daysFromCivil(Y, M, D) * 86400 + h * 3600 + m * 60 + sec;
   // смещение вида +03:00
   const char *p = strchr(s + 19, '+');
@@ -113,14 +120,12 @@ static void fetchStatus() {
   JsonObject th = doc["settings"]["thresholds"];
   xSemaphoreTake(g_nsMutex, portMAX_DELAY);
   g_ns.mmol = strncmp(units, "mmol", 4) == 0;
-  if (!th.isNull()) {
-    // В status.json пороги уже в мг/дл; на всякий случай переводим, если пришли ммоль
-    auto mg = [](float v) { return (int)lroundf(v < 40 ? v * 18.0f : v); };
-    g_ns.thHigh = mg(th["bgHigh"] | 216.0f);
-    g_ns.thTargetHigh = mg(th["bgTargetTop"] | 180.0f);
-    g_ns.thTargetLow = mg(th["bgTargetBottom"] | 72.0f);
-    g_ns.thLow = mg(th["bgLow"] | 63.0f);
-    g_ns.haveStatus = true;
+  // Nightscout API v1 передаёт пороги в мг/дл, независимо от units.
+  int ul=th["bgLow"] | 0, lo=th["bgTargetBottom"] | 0;
+  int hi=th["bgTargetTop"] | 0, uh=th["bgHigh"] | 0;
+  g_ns.haveStatus = ul>=20 && ul<lo && lo<hi && hi<uh && uh<=600;
+  if(g_ns.haveStatus) {
+    g_ns.thLow=ul;g_ns.thTargetLow=lo;g_ns.thTargetHigh=hi;g_ns.thHigh=uh;
   }
   xSemaphoreGive(g_nsMutex);
   s_statusOk = true;
@@ -176,13 +181,15 @@ static bool fetchEntries() {
   xSemaphoreTake(g_nsMutex, portMAX_DELAY);
   if (m > 0) {
     memcpy(g_ns.r, tmp, sizeof(Reading) * m);
-    g_ns.n = m;
   }
+  g_ns.n = m;
   g_ns.lastOkT = nowSec();
   g_ns.lastHttp = 200;
-  g_ns.err[0] = 0;
+  if (m==0) strlcpy(g_ns.err,"Nightscout: нет измерений",sizeof g_ns.err);
+  else g_ns.err[0] = 0;
+  if(m==0)g_ns.haveDs=false;
   xSemaphoreGive(g_nsMutex);
-  return true;
+  return m>0;
 }
 
 static void fetchDeviceStatus() {
@@ -200,11 +207,21 @@ static void fetchDeviceStatus() {
   filter[0]["created_at"] = true;
   JsonDocument doc;
   int code = getJson("/api/v1/devicestatus.json?count=5", doc, filter);
-  if (code != 200) return;
+  if (code != 200) {
+    xSemaphoreTake(g_nsMutex,portMAX_DELAY);g_ns.haveDs=false;xSemaphoreGive(g_nsMutex);
+    return;
+  }
   float iob = NAN, cob = NAN, res = NAN;
   int pb = -1, ub = -1;
   uint32_t lt = 0;
+  uint32_t now=nowSec();
+  bool hasRecent=false;
+  uint32_t latestDs=0;
   for (JsonObject d : doc.as<JsonArray>()) {
+    uint32_t stamp=parseIso(d["created_at"] | (const char*)nullptr);
+    if(!timeValid() || !stamp || stamp>now || now-stamp>=900)continue;
+    hasRecent=true;
+    if(stamp>latestDs)latestDs=stamp;
     JsonObject oa = d["openaps"];
     if (!oa.isNull()) {
       if (isnan(iob) && !oa["iob"]["iob"].isNull()) {
@@ -229,13 +246,14 @@ static void fetchDeviceStatus() {
     }
   }
   xSemaphoreTake(g_nsMutex, portMAX_DELAY);
-  g_ns.haveDs = true;
+  g_ns.haveDs = hasRecent;
+  g_ns.dsT = latestDs;
   g_ns.iob = iob;
   g_ns.cob = cob;
   g_ns.reservoir = res;
   g_ns.pumpBat = pb;
   g_ns.phoneBat = ub;
-  if (lt) g_ns.loopT = lt;
+  g_ns.loopT = lt && lt<=now ? lt : 0;
   xSemaphoreGive(g_nsMutex);
 }
 
@@ -244,7 +262,7 @@ static void nsTask(void *) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(500));
     if (WiFi.status() != WL_CONNECTED) continue;
-    if (g_set.nsUrl.length() == 0) {
+    if (s_url.length() == 0) {
       setErr(0, "Не задан адрес Nightscout");
       continue;
     }
@@ -265,8 +283,12 @@ static void nsTask(void *) {
 void nsInit() { g_nsMutex = xSemaphoreCreateMutex(); }
 
 void nsStart() {
-  static bool started = false;
-  if (started) return;
-  started = true;
-  xTaskCreatePinnedToCore(nsTask, "ns", 12288, nullptr, 1, nullptr, 1);
+  static bool started=false;
+  static uint32_t attempted=0;
+  if(started || (attempted && millis()-attempted<5000))return;
+  attempted=millis();
+  s_url=g_set.nsUrl;
+  s_token=g_set.nsToken;
+  started=xTaskCreatePinnedToCore(nsTask,"ns",12288,nullptr,1,nullptr,1)==pdPASS;
+  if(!started)setErr(-101,"Не запущена задача Nightscout");
 }
